@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-30
+
+### Fixed
+
+- `llm.generate_image` no longer sends `response_format` to `gpt-image*` models, which reject it with HTTP 400 ("Unknown parameter: 'response_format'"); other models still receive it. The default model `gpt-image-1` failed on every request before this fix.
+
+### Added
+
+- `llm.generate_image` takes an optional `quality` (`low`, `medium`, `high`, `auto`), sent to the provider only when set; `ordine check` refuses any other value.
+
 ## [0.3.1] - 2026-10-22
 
 ### Security
