@@ -34,6 +34,7 @@ from ordine.llm.keys import get_key
 logger = logging.getLogger(__name__)
 
 ImageProviderName = Literal["openai", "mock"]
+ImageQuality = Literal["low", "medium", "high", "auto"]
 
 
 class ImageBudgetError(Exception):
@@ -100,6 +101,7 @@ class GenerateImageParams(BaseModel):
     model: str = "gpt-image-1"
     size: str = "1024x1024"
     background: Literal["default", "white", "transparent"] = "default"
+    quality: ImageQuality | None = None
     filename_template: str = "img_{ordinal:04d}"
     timeout_seconds: float = Field(default=120.0, gt=0)
 
@@ -149,6 +151,19 @@ def _background_fields(background: str) -> dict[str, str]:
     return {"background": "white"}
 
 
+def _response_format_fields(model: str) -> dict[str, str]:
+    # gpt-image models always return b64_json and reject the parameter (HTTP 400).
+    if model.startswith("gpt-image"):
+        return {}
+    return {"response_format": "b64_json"}
+
+
+def _quality_fields(quality: str | None) -> dict[str, str]:
+    if quality is None:
+        return {}
+    return {"quality": quality}
+
+
 def _openai_images_url(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/v1/images/generations"
 
@@ -160,6 +175,7 @@ def generate_openai_image(
     size: str,
     background: str,
     timeout_seconds: float,
+    quality: str | None = None,
     client: httpx.Client | None = None,
     base_url: str = _OPENAI_DEFAULT_BASE,
     **_kwargs: object,
@@ -174,8 +190,9 @@ def generate_openai_image(
         "prompt": prompt,
         "size": size,
         "n": 1,
-        "response_format": "b64_json",
+        **_response_format_fields(model),
         **_background_fields(background),
+        **_quality_fields(quality),
     }
     owned = client is None
     http = client or httpx.Client()
@@ -337,6 +354,7 @@ class GenerateImageStep:
             prompt=row.prompt,
             size=params.size,
             background=params.background,
+            quality=params.quality,
             timeout_seconds=params.timeout_seconds,
             ordinal=ctx.ordinal,
         )

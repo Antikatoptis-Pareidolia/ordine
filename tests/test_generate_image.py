@@ -295,3 +295,129 @@ def test_llm_live_openai_generation(tmp_path: Path) -> None:
     assert result.status == "ok"
     assert result.output_path is not None
     Image.open(result.output_path)
+
+
+def _capture_openai_body(
+    monkeypatch: pytest.MonkeyPatch, *, model: str, quality: str | None = None
+) -> dict[str, object]:
+    monkeypatch.setattr("ordine.llm.steps.get_key", lambda _provider: "test-key")
+    png = render_mock_image(size="64x64", prompt="goat", ordinal=1)
+    encoded = base64.b64encode(png).decode()
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    kwargs: dict[str, object] = {}
+    if quality is not None:
+        kwargs["quality"] = quality
+    outcome = generate_openai_image(
+        model=model,
+        prompt="draw a goat",
+        size="1024x1024",
+        background="default",
+        timeout_seconds=30.0,
+        client=client,
+        **kwargs,
+    )
+    assert isinstance(outcome, ImageGenerationOutcome)
+    body = captured["body"]
+    assert isinstance(body, dict)
+    return body
+
+
+@pytest.mark.parametrize("model", ["gpt-image-1", "gpt-image-1-mini", "gpt-image-2"])
+def test_openai_gpt_image_body_has_no_response_format(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    body = _capture_openai_body(monkeypatch, model=model)
+    assert "response_format" not in body
+    assert body["model"] == model
+
+
+def test_openai_other_model_body_keeps_response_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = _capture_openai_body(monkeypatch, model="dall-e-3")
+    assert body["response_format"] == "b64_json"
+
+
+def test_openai_quality_absent_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = _capture_openai_body(monkeypatch, model="gpt-image-1")
+    assert "quality" not in body
+    assert set(body) == {"model", "prompt", "size", "n"}
+
+
+@pytest.mark.parametrize("quality", ["low", "medium", "high", "auto"])
+def test_openai_quality_present_is_sent(monkeypatch: pytest.MonkeyPatch, quality: str) -> None:
+    body = _capture_openai_body(monkeypatch, model="gpt-image-1", quality=quality)
+    assert body["quality"] == quality
+
+
+@pytest.mark.parametrize("quality", [None, "high"])
+def test_generate_image_step_passes_quality_to_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quality: str | None
+) -> None:
+    manifest = tmp_path / "assets.csv"
+    _manifest(manifest, [("goat.png", "a goat")])
+    seen: dict[str, object] = {}
+    real_mock = IMAGE_PROVIDERS["mock"]
+
+    def spy(**kwargs: object) -> ImageGenerationOutcome | ImageGenerationFailure:
+        seen.update(kwargs)
+        return real_mock(**kwargs)
+
+    monkeypatch.setitem(IMAGE_PROVIDERS, "mock", spy)
+    step = GenerateImageStep()
+    extra = {} if quality is None else {"quality": quality}
+    params = step.Params(manifest=str(manifest), provider="mock", size="128x128", **extra)
+    result = step.run(_ctx(tmp_path), params)
+    assert result.status == "ok"
+    assert seen["quality"] == quality
+
+
+def _check_playbook(tmp_path: Path, quality_line: str) -> object:
+    from typer.testing import CliRunner
+
+    from ordine.cli.main import app
+
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        f'[paths]\ndb = "{tmp_path / "ordine.sqlite3"}"\n'
+        f'workdir_root = "{tmp_path / "workdirs"}"\n',
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "assets.csv"
+    _manifest(manifest, [("goat.png", "a goat")])
+    playbook = tmp_path / "gen.yml"
+    playbook.write_text(
+        f"""version: 1
+name: gen
+trigger:
+  type: manifest
+  path: {manifest}
+  poll_seconds: 30
+steps:
+  - id: llm.generate_image
+    params:
+      manifest: {manifest}
+{quality_line}""",
+        encoding="utf-8",
+    )
+    return CliRunner().invoke(app, ["--config", str(config_file), "check", str(playbook), "--json"])
+
+
+@pytest.mark.parametrize("quality_line", ["", "      quality: high\n"])
+def test_check_accepts_valid_or_absent_quality(tmp_path: Path, quality_line: str) -> None:
+    result = _check_playbook(tmp_path, quality_line)
+    assert result.exit_code == 0, result.stdout
+    assert json.loads(result.stdout)["valid"] is True
+
+
+@pytest.mark.parametrize("bad", ["ultra", "HIGH", "hd", "standard"])
+def test_check_refuses_bad_quality(tmp_path: Path, bad: str) -> None:
+    result = _check_playbook(tmp_path, f"      quality: {bad}\n")
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["valid"] is False
+    assert any("quality" in problem["path"] for problem in payload["problems"])
